@@ -33,7 +33,8 @@ router.post(
 );
 router.post(
   "/users/:uid/adjust-financial",
-  adminAuth,
+  verifyToken,
+  checkAdmin,
   adjustUserFinancial
 );
 
