@@ -31,5 +31,10 @@ router.post(
   checkAdmin,
   adjustUserBalance
 );
+router.post(
+  "/users/:uid/adjust-financial",
+  adminAuth,
+  adjustUserFinancial
+);
 
 module.exports = router;
