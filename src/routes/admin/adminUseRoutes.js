@@ -6,7 +6,7 @@ const {
   getUserByUid,
   deleteUser,
   adjustUserBalance,
-  adjustUserFinancial,
+  adjustUserFinancial
 } = require("../../controllers/Admin/adminUsersControllers");
 
 const {
