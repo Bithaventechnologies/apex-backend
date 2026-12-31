@@ -574,12 +574,288 @@ const previousBalance = Number(storedBalance);
 
 
 
+const { randomUUID } = require("crypto");
 
+// ============================================
+// ADMIN ADJUST USER FINANCIAL ACCOUNT
+// POST /api/admin/users/:uid/adjust-financial
+// ============================================
+
+const adjustUserFinancial = async (req, res) => {
+  try {
+    const { uid } = req.params;
+    const { action, category, amount } = req.body;
+
+    // Validate UID
+    if (!uid || typeof uid !== "string" || !uid.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid user UID is required.",
+      });
+    }
+
+    // Validate action
+    if (!["add", "deduct"].includes(action)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Action must be "add" or "deduct".',
+      });
+    }
+
+    // Validate category
+    const allowedCategories = [
+      "deposit",
+      "profit",
+      "withdrawal",
+      "balance",
+    ];
+
+    if (!allowedCategories.includes(category)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid financial category.",
+      });
+    }
+
+    // Validate amount
+    const value = Number(amount);
+
+    if (
+      amount === undefined ||
+      amount === null ||
+      amount === "" ||
+      !Number.isFinite(value) ||
+      value <= 0 ||
+      !Number.isSafeInteger(Math.round(value * 100))
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a valid positive amount with at most 2 decimal places.",
+      });
+    }
+
+    const adjustmentAmount = Number(value.toFixed(2));
+
+    // Find user
+    const user = await prisma.user.findUnique({
+      where: {
+        uid: uid.trim(),
+      },
+      select: {
+        id: true,
+        uid: true,
+        name: true,
+        email: true,
+        balance: true,
+      },
+    });
+
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: "User not found.",
+      });
+    }
+
+    // Financial records are associated with the user's UID.
+    const transactionId = `ADMIN-${randomUUID()}`;
+
+    const result = await prisma.$transaction(async (tx) => {
+      const currentBalance = Number(user.balance || 0);
+
+      let newBalance = currentBalance;
+
+      // Calculate balance impact.
+      if (
+        category === "balance" ||
+        category === "deposit" ||
+        category === "profit"
+      ) {
+        newBalance =
+          action === "add"
+            ? currentBalance + adjustmentAmount
+            : currentBalance - adjustmentAmount;
+      }
+
+      if (category === "withdrawal") {
+        newBalance =
+          action === "add"
+            ? currentBalance - adjustmentAmount
+            : currentBalance + adjustmentAmount;
+      }
+
+      if (newBalance < 0) {
+        const error = new Error(
+          "Insufficient user balance for this adjustment."
+        );
+        error.statusCode = 400;
+        throw error;
+      }
+
+      // Prevent stale balance updates.
+      const balanceUpdate = await tx.user.updateMany({
+        where: {
+          id: user.id,
+          balance: currentBalance,
+        },
+        data: {
+          balance: newBalance,
+        },
+      });
+
+      if (balanceUpdate.count !== 1) {
+        const error = new Error(
+          "User balance changed. Refresh and try again."
+        );
+        error.statusCode = 409;
+        throw error;
+      }
+
+      // DEPOSIT
+      if (category === "deposit") {
+        if (action === "add") {
+          await tx.deposit.create({
+            data: {
+              uid: user.uid,
+              amount: adjustmentAmount,
+              from: "Admin adjustment",
+              to: user.email,
+              method: "admin",
+              transaction_id: transactionId,
+              status: "approved",
+            },
+          });
+        } else {
+          // Reversal: create a declined record for audit purposes.
+          // The approved deposit total is not reduced by this record.
+          // Deduction of historical deposits requires a separate
+          // reversal ledger or correction workflow.
+          const error = new Error(
+            "Deposit deductions require a deposit reversal workflow. Use add to credit deposits."
+          );
+          error.statusCode = 400;
+          throw error;
+        }
+      }
+
+      // PROFIT
+      if (category === "profit") {
+        if (action === "add") {
+          await tx.earning.create({
+            data: {
+              uid: user.uid,
+              amount: adjustmentAmount,
+              plan_name: "Admin credited profit",
+              plan_id: "admin",
+              investment_id: transactionId,
+            },
+          });
+        } else {
+          const error = new Error(
+            "Profit deductions require an earnings reversal workflow."
+          );
+          error.statusCode = 400;
+          throw error;
+        }
+      }
+
+      // WITHDRAWAL
+      if (category === "withdrawal") {
+        if (action === "add") {
+          await tx.withdrawal.create({
+            data: {
+              uid: user.uid,
+              amount: adjustmentAmount,
+              to: "Admin adjustment",
+              method: "admin",
+              emailAddress: user.email,
+              transaction_id: transactionId,
+              status: "approved",
+            },
+          });
+        } else {
+          const error = new Error(
+            "Withdrawal deductions require a withdrawal reversal workflow."
+          );
+          error.statusCode = 400;
+          throw error;
+        }
+      }
+
+      // BALANCE: only the User.balance field is changed.
+
+      // Fetch updated financial totals.
+      const [deposits, profits, withdrawals] = await Promise.all([
+        tx.deposit.aggregate({
+          where: {
+            uid: user.uid,
+            status: "approved",
+          },
+          _sum: {
+            amount: true,
+          },
+        }),
+
+        tx.earning.aggregate({
+          where: {
+            uid: user.uid,
+          },
+          _sum: {
+            amount: true,
+          },
+        }),
+
+        tx.withdrawal.aggregate({
+          where: {
+            uid: user.uid,
+            status: "approved",
+          },
+          _sum: {
+            amount: true,
+          },
+        }),
+      ]);
+
+      return {
+        totalDeposit: deposits._sum.amount || 0,
+        totalProfits: profits._sum.amount || 0,
+        totalWithdrawal: withdrawals._sum.amount || 0,
+        totalBalance: newBalance,
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "User financial account updated successfully.",
+      data: {
+        uid: user.uid,
+        category,
+        action,
+        amount: adjustmentAmount,
+        ...result,
+      },
+    });
+
+  } catch (error) {
+    console.error("Admin financial adjustment error:", error);
+
+    const statusCode = error.statusCode || 500;
+
+    return res.status(statusCode).json({
+      success: false,
+      message:
+        statusCode === 500
+          ? "Unable to adjust user financial account."
+          : error.message,
+    });
+  }
+};
 
 module.exports = {
   getAllUsers,
   getUserByUid,
   deleteUser,
   adjustUserBalance,
+  adjustUserFinancial,
 };
 
